@@ -28,6 +28,7 @@ const (
 // MatchTestFiles option, or from the default test directory.
 // If this option is not specified, test files will not be loaded.
 // Query files (.tfquery.hcl) are also loaded from the given directory.
+// State Migration files (.tfmigrate.hcl) are also loaded from the given directory.
 //
 // If this method returns nil, that indicates that the given directory does not
 // exist at all or could not be opened for some reason. Callers may wish to
@@ -76,6 +77,76 @@ func (p *Parser) LoadConfigDir(path string, opts ...Option) (*Module, hcl.Diagno
 		if mod != nil {
 			for _, qf := range queryFiles {
 				diags = diags.Extend(mod.appendQueryFile(qf))
+			}
+		}
+	}
+	// Check if we need to load state migration files
+	if len(fileSet.StateMigrations) > 0 {
+		stateMigrationFiles, fDiags := p.loadStateMigrateFiles(path, fileSet.StateMigrations)
+		diags = append(diags, fDiags...)
+		// If there are errors they may be duplicated below, so return early.
+		// We return an incomplete module representation.
+		if diags.HasErrors() {
+			mod.SourceDir = path
+			return mod, diags
+		}
+
+		if mod != nil {
+			mod.StateMigrationInstructions = &StateMigrationInstructions{}
+			for _, smf := range stateMigrationFiles {
+				diags = diags.Extend(mod.appendStateMigrationFile(smf))
+			}
+
+			// If there are errors that might raise false positive below, so return early.
+			// We return an incomplete module representation.
+			if diags.HasErrors() {
+				mod.SourceDir = path
+				return mod, diags
+			}
+
+			// Now, we perform some final checks that can only be done once all .tfmigrate.hcl files are loaded.
+			// Note: Other checks, like mutual exclusivity, were already performed when parsing single files or appending files.
+			ssp := mod.StateMigrationInstructions.StateStoreProvider
+			ss := mod.StateMigrationInstructions.MigrateFromStateStore
+			b := mod.StateMigrationInstructions.MigrateFromBackend
+			switch {
+			case ssp == nil && ss == nil && b == nil:
+				// Files present but all empty
+				diags = diags.Append(&hcl.Diagnostic{
+					Severity: hcl.DiagError,
+					Summary:  `Empty state migration configuration`,
+					Detail:   `The configuration includes .tfmigrate.hcl files, but they are empty. Please make sure they include the necessary blocks to define a state migration, or remove the files from your project.`,
+				})
+			case ss != nil && ssp == nil:
+				// Missing state_store_provider block
+				diags = diags.Append(&hcl.Diagnostic{
+					Severity: hcl.DiagError,
+					Summary:  `Missing "state_store_provider" block for state store migration`,
+					Detail:   `The configuration includes a "migrate_from_state_store" block but is missing the required "state_store_provider" block. Add a "state_store_provider" block to specify the provider to use when migrating state out of that state store.`,
+				})
+			case ss == nil && ssp != nil:
+				// Missing migrate_from_state_store block
+				diags = diags.Append(&hcl.Diagnostic{
+					Severity: hcl.DiagError,
+					Summary:  `Missing "migrate_from_state_store" block for state store migration`,
+					Detail:   `The configuration includes a "state_store_provider" block but is missing the required "migrate_from_state_store" block. Add a "migrate_from_state_store" block to specify the state store to migrate from.`,
+				})
+			case ss != nil && ssp != nil:
+				// Both migrate_from_state_store and state_store_provider blocks are present,
+				// but are they in agreement with each other?
+				if ss.Provider.Name != ssp.Name {
+					diags = diags.Append(&hcl.Diagnostic{
+						Severity: hcl.DiagError,
+						Summary:  `Inconsistent provider information for state migration`,
+						Detail: fmt.Sprintf(`The configuration's "state_store_provider" block defines a provider called %q but the "migrate_from_state_store" block uses a provider called %q instead. Please update the blocks so that they are in agreement.`,
+							ssp.Name,
+							ss.Provider.Name,
+						),
+					})
+				} else {
+					// They match, so copy across relevant data.
+					ss.ProviderAddr = ssp.Type
+				}
 			}
 		}
 	}
@@ -215,6 +286,19 @@ func (p *Parser) loadQueryFiles(basePath string, paths []string) ([]*QueryFile, 
 		if f != nil {
 			files = append(files, f)
 		}
+	}
+
+	return files, diags
+}
+
+func (p *Parser) loadStateMigrateFiles(basePath string, paths []string) ([]*StateMigrationFile, hcl.Diagnostics) {
+	var diags hcl.Diagnostics
+
+	files := make([]*StateMigrationFile, 0, len(paths))
+	for _, path := range paths {
+		f, fDiags := p.LoadStateMigrationFile(path)
+		diags = append(diags, fDiags...)
+		files = append(files, f)
 	}
 
 	return files, diags
